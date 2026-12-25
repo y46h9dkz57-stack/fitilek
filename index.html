@@ -3043,11 +3043,23 @@ async function slot(el){
   try{const own=await t.soundButton(need?el:null);if(place===el&&!(need&&own))b.remove('vb');}catch(e){b.remove('vb');}
 }
 function drop(){const t=tts;tts=null;document.body.classList.remove('vb');try{if(t&&t.soundButton)t.soundButton(null).catch(()=>{});}catch(e){}if(change)change();}
+let turn=0;
+const talking=()=>busy>0||clip&&clip.left()>.02||S&&(S.speaking||S.pending);
+function after(f){const t=turn,t0=Date.now();(function w(){if(t!==turn)return;if(talking()&&Date.now()-t0<9000)setTimeout(w,70);else f();})();}   // очередь между записью и голосом телефона
 // x — слово, фраза или список слогов; o.q — после предыдущей фразы, o.syl — отдельные слоги: их читает только живой голос
 function say(x,o={}){
   if(!x)return;if(!ru&&S)pick();
-  const m=mode();if(m==='off'||o.syl&&m!=='live')return;
-  if(m==='live'){clip.play(Array.isArray(x)?x:[x],o,duck);return;}
+  let m=mode();if(m==='off'||o.syl&&m!=='live')return;
+  if(m==='live'){
+    const l=Array.isArray(x)?x:[x],own=clip.can(l);if(!own&&o.syl)return;
+    const alt=tts?'claude':ru?'dev':null;if(!own&&!alt)return;
+    if(!o.q){turn++;clip.stop();if(S&&(S.speaking||S.pending)){S.cancel();busy=0;}}
+    if(own){if(o.q&&S&&(S.speaking||S.pending))after(()=>clip.play(l,o,duck));else clip.play(l,o,duck);return;}
+    m=alt;if(o.q&&clip.left()>0){after(()=>speak(m,x,{...o,q:0}));return;}   // слова без записи читает другой голос
+  }
+  speak(m,x,o);
+}
+function speak(m,x,o){
   const t=Array.isArray(x)?x.join(''):x;
   if(m==='dev'){
     const u=new SpeechSynthesisUtterance(t);u.lang='ru-RU';u.voice=ru;u.rate=.95;u.pitch=1;
@@ -3059,8 +3071,8 @@ function say(x,o={}){
     try{const p=o.q&&tts.add?tts.add(t,a):tts.speak(t,a);if(p&&p.catch)p.catch(e=>{if(e&&(e.code==='not_granted'||e.code==='unavailable'))drop();});}catch(e){}
   }
 }
-function unlock(){if(S&&mode()==='dev')try{const u=new SpeechSynthesisUtterance(' ');u.volume=0;S.speak(u);}catch(e){}}
-function stop(){try{if(S&&said)S.cancel();if(clip)clip.stop();if(tts){const p=tts.stop();if(p&&p.catch)p.catch(()=>{});}}catch(e){}if(busy&&duck)duck(false);busy=0;}
+function unlock(){if(S&&(mode()==='dev'||mode()==='live'&&ru&&!tts))try{const u=new SpeechSynthesisUtterance(' ');u.volume=0;S.speak(u);}catch(e){}}
+function stop(){turn++;try{if(S&&said)S.cancel();if(clip)clip.stop();if(tts){const p=tts.stop();if(p&&p.catch)p.catch(()=>{});}}catch(e){}if(busy&&duck)duck(false);busy=0;}
 return{say:(x,o)=>{said=1;say(x,o);},unlock,stop,slot,onDuck:f=>{duck=f;},onChange:f=>{change=f;},
   get label(){return NAME[mode()];},get many(){return modes().length>1;},get mode(){return mode();},
   set:v=>{want=v||null;},next(){const m=modes(),i=m.indexOf(mode());stop();want=m[(i+1)%m.length];slot(place);return want;},
@@ -3108,15 +3120,23 @@ async function read(file){ // запись диктофона в любом фо
 
 // ---------- хранение: браузер и личные данные учётной записи ----------
 let parts={},buf={},ref=null;
-const all=()=>Object.assign({},...Object.values(parts).map(p=>p.c));
+const KEYS=['words2','lines2','syl','lines','tips','words'];                       // при повторе слова берётся запись из раздела, стоящего позже
+const all=()=>Object.assign({},...KEYS.filter(k=>parts[k]).map(k=>parts[k].c));
 let map={};
-function use(){map=all();buf={};Voice.clips(Object.keys(map).length?{play,stop}:null);}
-function keep(k){try{localStorage.setItem(LS+k,JSON.stringify(parts[k]));return true;}catch(e){return false;}}
+function use(){map=all();buf={};Voice.clips(Object.keys(map).length?{play,stop,can,left}:null);}
+// записи занимают несколько мегабайт, поэтому хранятся в IndexedDB; localStorage — запасной вариант
+const idb=(f,m='readwrite')=>new Promise((ok,no)=>{const q=indexedDB.open('fitilek-voice',1);q.onupgradeneeded=()=>q.result.createObjectStore('p');q.onerror=()=>no(q.error);q.onsuccess=()=>{const d=q.result,t=d.transaction('p',m),r=f(t.objectStore('p'));t.oncomplete=()=>{d.close();ok(r&&r.result);};t.onerror=t.onabort=()=>{d.close();no(t.error);};};});
+async function keep(k){try{await idb(s=>s.put(parts[k],k));try{localStorage.removeItem(LS+k);}catch(e){}return true;}catch(e){try{localStorage.setItem(LS+k,JSON.stringify(parts[k]));return true;}catch(e){return false;}}}
+async function load(){for(const k of KEYS)try{const o=await idb(s=>s.get(k),'readonly');if(o&&o.c&&!(parts[k]&&parts[k].at>o.at))parts[k]=o;else if(parts[k])await keep(k);}catch(e){}use();}
+async function pack2(file){ // готовый файл с голосами заменяет прежние записи
+  const o=JSON.parse(await file.text());if(o.fitilek!=='voice'||!o.parts)throw 0;let n=0,ok=true;
+  for(const k of KEYS){const p=o.parts[k];if(!p||!p.c)continue;parts[k]={at:Date.now(),c:p.c};n+=Object.keys(p.c).length;ok=await keep(k)&&ok;}
+  use();for(const k of KEYS)if(o.parts[k])push(k);return{n,ok};}
 for(const k of['words','tips','lines','syl','words2','lines2'])try{const o=JSON.parse(localStorage.getItem(LS+k));if(o&&o.c)parts[k]=o;}catch(e){}
 async function cloud(db,id){ // записи, сделанные на другом устройстве
   ref=n=>db.doc('data/users/'+id+'/'+n);
   try{const s=await ref('voice').get();const d=s.exists?s.data():{};
-    for(const k in d.p||{}){const q=d.p[k];if(parts[k]&&parts[k].at>=q.at)continue;const c={};for(let i=0;i<q.n;i++){const z=await ref('voice-'+k+'-'+i).get();if(!z.exists)throw 0;Object.assign(c,z.data().c);}parts[k]={at:q.at,c};keep(k);}
+    for(const k in d.p||{}){const q=d.p[k];if(parts[k]&&parts[k].at>=q.at)continue;const c={};for(let i=0;i<q.n;i++){const z=await ref('voice-'+k+'-'+i).get();if(!z.exists)throw 0;Object.assign(c,z.data().c);}parts[k]={at:q.at,c};await keep(k);}
     use();for(const k in parts)if(!(d.p&&d.p[k]&&d.p[k].at>=parts[k].at))await push(k);
   }catch(e){}
 }
@@ -3125,21 +3145,23 @@ async function push(k){ // документ не более 90 КБ, поэто�
   try{for(let i=0;i<docs.length;i++)await ref('voice-'+k+'-'+i).set({c:docs[i]});const s=await ref('voice').get(),p={...(s.exists?s.data().p:{})};p[k]={at:parts[k].at,n:docs.length};await ref('voice').set({p});return true;}catch(e){return false;}
 }
 async function save(k,c){c={...(parts[k]?parts[k].c:{}),...c};parts[k]={at:Date.now(),c};                       // не найденные слова остаются из прежней записи
-  const a=keep(k);use();const b=await push(k);return a||b;}
-function drop(k){delete parts[k];try{localStorage.removeItem(LS+k);}catch(e){}use();if(ref)ref('voice').get().then(s=>{const p={...(s.exists?s.data().p:{})};delete p[k];return ref('voice').set({p});}).catch(()=>{});}
+  const a=await keep(k);use();const b=await push(k);return a||b;}
+function drop(k){delete parts[k];idb(s=>s.delete(k)).catch(()=>{});try{localStorage.removeItem(LS+k);}catch(e){}use();if(ref)ref('voice').get().then(s=>{const p={...(s.exists?s.data().p:{})};delete p[k];return ref('voice').set({p});}).catch(()=>{});}
 
 // ---------- воспроизведение ----------
 let live=[],busy=0,tail=0;
 function sound(f){const ac=Sound.ctx();if(!ac)return null;const b=ac.createBuffer(1,f.length,RATE);b.getChannelData(0).set(f);return b;}
 function put(b,at,duck){const ac=Sound.ctx(),s=ac.createBufferSource();s.buffer=b;s.connect(Sound.vox());s.start(at);live.push(s);busy++;if(duck)duck(true);s.onended=()=>{live=live.filter(q=>q!==s);busy=Math.max(0,busy-1);if(!busy&&duck)duck(false);};}
-function play(list,o,duck){
-  const ac=Sound.ctx();if(!ac||ac.state!=='running')return;let q=list.map(norm);
+function keys(list){let q=list.map(norm);
   if(q.length===1&&!map[q[0]]){const h=q[0].split(' ')[0];if(h==='молодец'&&map[h])q=[h];}
-  if(q.some(k=>!map[k]))return;if(!o.q){stop();tail=0;}let t=Math.max(ac.currentTime+.02,tail+(o.q?.22:0));
+  return q.some(k=>!map[k])?null:q;}
+const can=l=>!!keys(l),left=()=>{const ac=Sound.ctx();return ac&&live.length?Math.max(0,tail-ac.currentTime):0;};
+function play(list,o,duck){
+  const ac=Sound.ctx();if(!ac||ac.state!=='running')return;const q=keys(list);if(!q)return;if(!o.q){stop();tail=0;}let t=Math.max(ac.currentTime+.02,tail+(o.q?.22:0));
   for(const k of q){const b=buf[k]||(buf[k]=sound(unpack(map[k])));if(!b)return;put(b,t,duck);t+=b.duration-(o.syl?.05:0)+(o.gap||0);}tail=t;
 }
 function stop(){for(const s of live)try{s.stop();}catch(e){}live=[];tail=0;}
-return{slice,read,pack,unpack,norm,save,drop,cloud,play,stop,sound,put,RATE,init:use,has:k=>parts[k]?Object.keys(parts[k].c).length:0,get map(){return map;}};
+return{slice,read,pack,unpack,norm,save,drop,cloud,play,can,left,stop,sound,put,RATE,init(){use();return load();},bring:pack2,has:k=>parts[k]?Object.keys(parts[k].c).length:0,get map(){return map;}};
 })();
 </script>
 <script>
@@ -3148,7 +3170,7 @@ const Studio=(()=>{
 'use strict';
 const PARTS=[['words','Слова','этапы 1–5'],['tips','Подсказки','задания и похвала'],['lines','Фразы и загадки','этапы 1–5'],['words2','Новые слова','этапы 6–10'],['lines2','Новые фразы','этапы 6–10'],['syl','Слоги','по желанию']];
 const SHOW={ЗАМОК:'ЗАМО́К'},$=id=>document.getElementById(id);
-let back=()=>{},name='',list={},raf=0,lock=null,box=null;
+let back=()=>{},live=()=>{},name='',list={},raf=0,lock=null,box=null;
 const el=(t,o={},...k)=>{const e=document.createElement(t);for(const a in o)a==='on'?e.onclick=o.on:a==='text'?e.textContent=o.text:e[a]=o[a];e.append(...k.filter(Boolean));return e;};
 const nf=(n,a,b,c)=>{const d=n%10,h=n%100;return n+' '+(d===1&&h!==11?a:d>1&&d<5&&(h<12||h>14)?b:c);};
 function plan(k){ // время показа: длиннее слово — дольше показ; разная длительность помогает совместить запись с показом
@@ -3163,10 +3185,16 @@ function close(){Sound.hold(false);Sound.wake();free();back();}
 function free(){try{if(lock)lock.release();}catch(e){}lock=null;}
 function home(){
   page(head('Живой голос',close),el('p',{text:'Слова в игре прочитает близкий человек. Потребуется диктофон на этом же телефоне.'}),
+    el('button',{className:'btn go',text:'Загрузить готовые голоса',on:bring}),el('p',{text:'Если вам прислали файл с голосами, выберите его здесь. Если файла нет, запишите голос сами:'}),
     el('ol',{},...['Включите запись в диктофоне и вернитесь в игру.','Читайте вслух слова, которые покажет игра.','Остановите запись и загрузите её здесь.'].map(t=>el('li',{text:t}))),
     ...PARTS.map(([k,t,i])=>{const h=Clips.has(k);return el('button',{className:'part',on:()=>ready(k)},el('span',{text:t},el('small',{text:nf(list[k].length,'запись','записи','записей')+', '+mins(k)+'. '+i[0].toUpperCase()+i.slice(1)})),el('i',{className:h?'ok':'',text:h?'Записано':'Начать'}));}),
     el('p',{text:'Запись хранится только у вас: в этом браузере и в личных данных учётной записи.'}));
 }
+function bring(){const f=el('input',{type:'file'});f.onchange=async()=>{if(!f.files[0])return;page(head('Загружаю голоса',()=>{}),el('p',{text:'Обычно это занимает несколько секунд.'}));
+  let r=null;try{r=await Clips.bring(f.files[0]);}catch(e){}
+  if(!r||!r.n){page(head('Файл не подошёл',home),el('p',{text:'Нужен файл с голосами: его название начинается со слова golosa.'}),el('button',{className:'btn go',text:'Выбрать другой файл',on:bring}));return;}
+  Voice.set('live');live();Sound.hold(false);Sound.wake();const t=()=>Voice.say('Собери слово');
+  page(head('Голоса загружены',()=>{Clips.stop();Sound.hold(true);home();}),el('p',{text:'Записей: '+r.n+'.'+(r.ok?' Они сохранены в этом телефоне и работают без сети.':' Сохранить их не удалось: в телефоне не хватает места.')}),el('button',{className:'btn go',text:'Проверить звук',on:t}),el('button',{className:'btn lt',text:'К уровням',on:close}));};f.click();}
 function ready(k){
   const t=PARTS.find(p=>p[0]===k)[1],h=Clips.has(k);
   page(head(t,home),el('p',{text:'Включите запись в диктофоне, вернитесь в игру и нажмите кнопку. Каждое слово читайте один раз, спокойно и чётко, как ребёнку. Если оговорились, продолжайте: часть можно записать заново.'}),
@@ -3200,7 +3228,7 @@ function review(k,r){ // проверка на слух: нажатие на с�
     r&&el('button',{className:'btn go',text:'Сохранить',on:async()=>{const c={};r.clips.forEach((f,i)=>{if(f)c[Clips.norm(L[i])]=Clips.pack(f);});page(head('Сохраняю',()=>{}));const ok=await Clips.save(k,c);Voice.set('live');if(ok){Sound.hold(true);home();}else page(head('Запись не сохранилась',home),el('p',{text:'В браузере не хватило места. Отправьте запись в чат с Claude.'}));}}),
     r&&el('button',{className:'btn lt',text:'Выбрать другую запись',on:()=>pickFile(k)}),el('div',{className:'chips'},...chips));
 }
-return{init(f){back=f;box=$('rec');},open,state,plan,lists:n=>{list=Reading.script(n);return list;}};
+return{init(f,g){back=f;live=g||live;box=$('rec');},open,state,plan,lists:n=>{list=Reading.script(n);return list;}};
 })();
 </script>
 <script>
@@ -3755,7 +3783,7 @@ $('nm').addEventListener('keydown',e=>{e.stopPropagation();if(e.key==='Enter'&&!
 $('nm').addEventListener('keyup',e=>e.stopPropagation());
 tap('bnon',()=>{Voice.unlock();named('');});
 tap('bread',goRead);
-Studio.init(()=>{show('levels');cards();});Clips.init();
+Studio.init(()=>{show('levels');cards();},()=>{save.vm='live';persist();});Clips.init();
 tap('bvoc',()=>{save.vm=Voice.next();persist();snd();Voice.unlock();setTimeout(()=>Voice.say('Молодец!'),60);});
 tap('bback',()=>{show('title');titleText();});
 tap('bsnd',()=>{const o=save.s||save.m?0:1;save.s=save.m=o;persist();snd();});
