@@ -1,5 +1,5 @@
 // Запуск из памяти телефона; новая версия страницы берётся, когда есть сеть
-const V='grad-page-44c8dd63d4',FILES=['./','manifest.webmanifest','icon-180.png','icon-192.png'];
+const V='grad-page-8345cb86a4',FILES=['./','manifest.webmanifest','icon-180.png','icon-192.png'];
 self.addEventListener('install',e=>e.waitUntil((async()=>{const c=await caches.open(V);await c.addAll(FILES.map(f=>new Request(f,{cache:'reload'})));await self.skipWaiting();})()));
 self.addEventListener('activate',e=>e.waitUntil((async()=>{for(const k of await caches.keys())if(k.startsWith('grad-page-')&&k!==V)await caches.delete(k);await self.clients.claim();})()));
 // музыку телефон просит кусками
